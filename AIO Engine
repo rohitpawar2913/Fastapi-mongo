@@ -1,0 +1,128 @@
+from fastapi import FastAPI, Header, HTTPException, Depends
+from odmantic import Model, Field, AIOEngine
+from motor.motor_asyncio import AsyncIOMotorClient
+from typing import Optional, List
+from datetime import datetime
+
+client = AsyncIOMotorClient("mongodb://localhost:27017")
+engine = AIOEngine(client=client, database="rental_billing")
+
+class Owner(Model):
+    name: str
+    phone: str
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+class Tenant(Model):
+    owner_id: str
+    name: str
+    phone: str
+    room_no: str
+
+class Bill(Model):
+    owner_id: str
+    tenant_id: str
+    month: str
+    meter_reading: int
+    rate: float
+    amount: float
+    is_paid: bool = False
+    paid_at: Optional[datetime] = None
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+SUPER_ADMIN_TOKEN = "SUPER_ADMIN_SECRET"
+
+def owner_auth(token: str = Header(...)):
+    if not token.startswith("OWNER_"):
+        raise HTTPException(401, "Invalid owner token")
+    return token
+
+def admin_auth(token: str = Header(...)):
+    if token != SUPER_ADMIN_TOKEN:
+        raise HTTPException(403, "Unauthorized admin")
+
+app = FastAPI()
+
+@app.post("/auth/login")
+async def owner_login(phone: str):
+    return {"token": f"OWNER_{phone}"}
+
+@app.post("/owners/{owner_id}/tenants")
+async def create_tenant(owner_id: str, tenant: Tenant, auth=Depends(owner_auth)):
+    tenant.owner_id = owner_id
+    await engine.save(tenant)
+    return tenant
+
+@app.get("/owners/{owner_id}/tenants", response_model=List[Tenant])
+async def list_tenants(owner_id: str, auth=Depends(owner_auth)):
+    return await engine.find(Tenant, Tenant.owner_id == owner_id)
+
+@app.get("/owners/{owner_id}/tenants/{tenant_id}")
+async def get_tenant(tenant_id: str, auth=Depends(owner_auth)):
+    return await engine.find_one(Tenant, Tenant.id == tenant_id)
+
+@app.post("/owners/{owner_id}/bills")
+async def create_bill(owner_id: str, data: dict, auth=Depends(owner_auth)):
+    rate = data.get("rate", 10)
+    amount = data["meter_reading"] * rate
+    bill = Bill(
+        owner_id=owner_id,
+        tenant_id=data["tenant_id"],
+        month=data["month"],
+        meter_reading=data["meter_reading"],
+        rate=rate,
+        amount=amount
+    )
+    await engine.save(bill)
+    return bill
+
+@app.get("/owners/{owner_id}/bills")
+async def list_bills(owner_id: str, month: Optional[str] = None, auth=Depends(owner_auth)):
+    query = Bill.owner_id == owner_id
+    if month:
+        query = query & (Bill.month == month)
+    return await engine.find(Bill, query)
+
+@app.put("/bills/{bill_id}/pay")
+async def pay_bill(bill_id: str):
+    bill = await engine.find_one(Bill, Bill.id == bill_id)
+    bill.is_paid = True
+    bill.paid_at = datetime.utcnow()
+    await engine.save(bill)
+    return {"receipt_id": str(bill.id)}
+
+@app.get("/analytics/monthly")
+async def monthly_analytics(auth=Depends(owner_auth)):
+    bills = await engine.find(Bill)
+    return {
+        "total": sum(b.amount for b in bills),
+        "paid": sum(b.amount for b in bills if b.is_paid)
+    }
+
+@app.get("/analytics/yearly")
+async def yearly_analytics(auth=Depends(owner_auth)):
+    bills = await engine.find(Bill)
+    return {
+        "total_bills": len(bills),
+        "paid_bills": len([b for b in bills if b.is_paid])
+    }
+
+@app.post("/admin/owners")
+async def create_owner(owner: Owner, auth=Depends(admin_auth)):
+    await engine.save(owner)
+    return owner
+
+@app.get("/admin/owners")
+async def list_owners(auth=Depends(admin_auth)):
+    return await engine.find(Owner)
+
+@app.get("/admin/tenants")
+async def all_tenants(auth=Depends(admin_auth)):
+    return await engine.find(Tenant)
+
+@app.get("/admin/bills")
+async def all_bills(auth=Depends(admin_auth)):
+    return await engine.find(Bill)
+
+@app.get("/bills/{bill_id}")
+async def view_bill(bill_id: str):
+    return await engine.find_one(Bill, Bill.id == bill_id)
